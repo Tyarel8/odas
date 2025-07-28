@@ -3,3 +3,5 @@ bin
 lib
 .vscode
 *.raw
+build.nu
+config.cfg
