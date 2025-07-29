@@ -38,15 +38,10 @@
     #include <utils/fft.h>
 
     typedef struct freq2frame_obj {
-
         unsigned int frameSize;
         unsigned int halfFrameSize;
-
-        window_obj * win;
-        float * frame;
-
-        fft_obj * fft;
-
+        float * ist_input;
+        float * ist_result;
     } freq2frame_obj;
 
     freq2frame_obj * freq2frame_construct_zero(const unsigned int frameSize, const unsigned int halfFrameSize);

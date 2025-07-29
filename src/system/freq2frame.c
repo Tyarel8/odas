@@ -1,79 +1,144 @@
+#include <system/freq2frame.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <fftw3.h>
 
-   /**
-    * \file     freq2frame.c
-    * \author   François Grondin <francois.grondin2@usherbrooke.ca>
-    * \version  2.0
-    * \date     2018-03-18
-    * \copyright
-    *
-    * Permission is hereby granted, free of charge, to any person obtaining
-    * a copy of this software and associated documentation files (the
-    * "Software"), to deal in the Software without restriction, including
-    * without limitation the rights to use, copy, modify, merge, publish,
-    * distribute, sublicense, and/or sell copies of the Software, and to
-    * permit persons to whom the Software is furnished to do so, subject to
-    * the following conditions:
-    *
-    * The above copyright notice and this permission notice shall be
-    * included in all copies or substantial portions of the Software.
-    *
-    * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
-    * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
-    * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
-    * NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
-    * LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-    * OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
-    * WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
-    *
-    */
-    
-    #include <system/freq2frame.h>
+// --- Start of code integrated from st.c ---
 
-    freq2frame_obj * freq2frame_construct_zero(const unsigned int frameSize, const unsigned int halfFrameSize) {
+static char *Wisfile = NULL;
+static char *Wistemplate = "%s/.fftwis_is_transform";
+#define WISLEN 21
 
-        freq2frame_obj * obj;
+static void set_wisfile(void) {
+  char *home;
 
-        obj = (freq2frame_obj *) malloc(sizeof(freq2frame_obj));
+  if (Wisfile)
+    return;
+  home = getenv("HOME");
+  if (home == NULL) {
+    home = ".";
+  }
+  Wisfile = (char *)malloc(strlen(home) + WISLEN + 1);
+  sprintf(Wisfile, Wistemplate, home);
+}
 
-        obj->frameSize = frameSize;
-        obj->halfFrameSize = halfFrameSize;
+static void ist(int len, int lo, int hi, float *data, float *result) {
+  int i, n, l2;
+  float *p;
+  FILE *wisdom;
+  static int planlen = 0;
+  static fftwf_plan p2;
+  static fftwf_complex *h, *H;
 
-        obj->win = windowing_roothann(frameSize);
-        obj->frame = (float *) malloc(sizeof(float) * frameSize);
-        memset(obj->frame, 0x00, sizeof(float) * frameSize);
-        obj->fft = fft_construct(frameSize);
+  if (lo == 0 && hi == 0) {
+    hi = len / 2;
+  }
 
-        return obj;
+  if (len != planlen && planlen > 0) {
+    fftwf_destroy_plan(p2);
+    fftwf_free(h);
+    fftwf_free(H);
+    planlen = 0;
+  }
 
+  if (planlen == 0) {
+    planlen = len;
+    h = fftwf_malloc(sizeof(fftwf_complex) * len);
+    H = fftwf_malloc(sizeof(fftwf_complex) * len);
+
+    set_wisfile();
+    wisdom = fopen(Wisfile, "r");
+    if (wisdom) {
+      fftwf_import_wisdom_from_file(wisdom);
+      fclose(wisdom);
     }
 
-    void freq2frame_destroy(freq2frame_obj * obj) {
+    p2 = fftwf_plan_dft_1d(len, H, h, FFTW_BACKWARD, FFTW_MEASURE);
 
-        window_destroy(obj->win);
-        free((void *) obj->frame);
-        fft_destroy(obj->fft);
+    wisdom = fopen(Wisfile, "w");
+    if (wisdom) {
+      fftwf_export_wisdom_to_file(wisdom);
+      fclose(wisdom);
+    }
+  }
 
-        free((void *) obj);        
+  memset(H, 0, sizeof(fftwf_complex) * len);
+  p = data;
+  for (n = lo; n <= hi; n++) {
+    for (i = 0; i < len; i++) {
+      H[n][0] += *p++;
+      H[n][1] += *p++;
+    }
+  }
 
+  l2 = (len + 1) / 2;
+  for (i = 1; i < l2; i++) {
+    H[i][0] /= 2.;
+    H[i][1] /= 2.;
+  }
+  l2 = len / 2 + 1;
+  for (i = l2; i < len; i++) {
+    H[i][0] = H[len - i][0];
+    H[i][1] = -H[len - i][1];
+  }
+
+  fftwf_execute(p2);
+  p = result;
+  for (i = 0; i < len; i++) {
+    *p++ = h[i][0] / len;
+  }
+}
+
+// --- End of code integrated from st.c ---
+
+freq2frame_obj *freq2frame_construct_zero(const unsigned int frameSize,
+                                          const unsigned int halfFrameSize) {
+  freq2frame_obj *obj;
+
+  obj = (freq2frame_obj *)malloc(sizeof(freq2frame_obj));
+  obj->frameSize = frameSize;
+  obj->halfFrameSize = halfFrameSize;
+
+  obj->ist_input =
+    (float *)malloc(sizeof(float) * halfFrameSize * frameSize * 2);
+  obj->ist_result = (float *)malloc(sizeof(float) * frameSize);
+
+  set_wisfile();
+
+  return obj;
+}
+
+void freq2frame_destroy(freq2frame_obj *obj) {
+  free((void *)obj->ist_input);
+  free((void *)obj->ist_result);
+  free((void *)obj);
+}
+
+void freq2frame_process(freq2frame_obj *obj, const freqs_obj *freqs,
+                        frames_obj *frames) {
+  unsigned int iSignal, iFreq, iTime;
+  float real_val, imag_val;
+
+  for (iSignal = 0; iSignal < frames->nSignals; iSignal++) {
+    for (iFreq = 0; iFreq < obj->halfFrameSize; iFreq++) {
+      // CORRECTED: Use interleaved indexing to read from the 2D float** array
+      real_val = (float)freqs->array[iSignal][2 * iFreq];
+      imag_val = (float)freqs->array[iSignal][2 * iFreq + 1];
+
+      for (iTime = 0; iTime < obj->frameSize; iTime++) {
+        unsigned int index = (iFreq * obj->frameSize + iTime) * 2;
+        obj->ist_input[index] = real_val;
+        obj->ist_input[index + 1] = imag_val;
+      }
     }
 
-    void freq2frame_process(freq2frame_obj * obj, const freqs_obj * freqs, frames_obj * frames) {
+    ist(obj->frameSize, 0, obj->halfFrameSize - 1, obj->ist_input,
+        obj->ist_result);
 
-        unsigned int iSignal;
-        unsigned int iSample;
-
-        for (iSignal = 0; iSignal < frames->nSignals; iSignal++) {
-
-            fft_c2r(obj->fft, 
-                    freqs->array[iSignal],
-                    obj->frame);
-
-            for (iSample = 0; iSample < obj->frameSize; iSample++) {
-
-                frames->array[iSignal][iSample] = obj->win->array[iSample] * obj->frame[iSample];
-
-            }
-
-        }
-
+    for (iTime = 0; iTime < obj->frameSize; iTime++) {
+      frames->array[iSignal][iTime] = (float)obj->ist_result[iTime];
     }
+  }
+}
